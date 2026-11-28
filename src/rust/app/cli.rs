@@ -861,12 +861,12 @@ pub fn handle_early_cli_args() -> bool {
 pub fn handle_cli_args() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
-    // A no-argument launch is the only Windows entry point allowed to clear the
-    // manual-stop marker.  Keep the guard here as well as in mcp-server so an
-    // older host process cannot bypass the marker by spawning a newer iterate
-    // executable directly.
+    // The Windows desktop shortcut can clear the stop marker. The server also
+    // starts popups without arguments, with their role set in the environment.
     #[cfg(target_os = "windows")]
-    if blocks_manual_stop_cli_mode(&args) && crate::app::windows_lifecycle::is_manually_stopped() {
+    if (blocks_manual_stop_cli_mode(&args) || super::builder::is_standalone_mcp_launch(&args))
+        && crate::app::windows_lifecycle::is_manually_stopped()
+    {
         anyhow::bail!(crate::app::windows_lifecycle::MANUALLY_STOPPED_MESSAGE);
     }
 

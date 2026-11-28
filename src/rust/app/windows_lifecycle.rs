@@ -110,7 +110,7 @@ pub fn activate_manual_launch_if_requested(args: &[String]) -> anyhow::Result<()
 
     #[cfg(target_os = "windows")]
     {
-        if args.len() != 1 {
+        if args.len() != 1 || super::builder::is_standalone_mcp_launch(args) {
             return Ok(());
         }
 

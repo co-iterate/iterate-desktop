@@ -2,6 +2,7 @@
 //! never an acknowledgement from the model. The lock detects service exit.
 use std::{
     fs::{self, File, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -36,9 +37,17 @@ impl Drop for ResponseFileClaim {
 pub fn publish_claimed_response_file(response_file: &Path, content: &str) -> std::io::Result<()> {
     let pending_file = response_file.with_extension(format!("pending-{}", uuid::Uuid::new_v4()));
     // 先完整写入并落盘，再用硬链接原子发布：目标已存在时失败，保证只有第一个写者交付
-    let result = fs::write(&pending_file, content)
-        .and_then(|_| fs::File::open(&pending_file)?.sync_all())
-        .and_then(|_| fs::hard_link(&pending_file, response_file));
+    let mut pending = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pending_file)?;
+    let result = (|| {
+        pending.write_all(content.as_bytes())?;
+        // Windows requires write access on the handle used to flush the file.
+        pending.sync_all()?;
+        drop(pending);
+        fs::hard_link(&pending_file, response_file)
+    })();
     let _ = fs::remove_file(&pending_file);
     result
 }

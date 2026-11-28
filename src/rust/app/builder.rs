@@ -16,7 +16,7 @@ use std::sync::Arc;
 use tauri::utils::assets::AssetKey;
 use tauri::{Builder, Manager};
 
-fn is_standalone_mcp_launch(args: &[String]) -> bool {
+pub(super) fn is_standalone_mcp_launch(args: &[String]) -> bool {
     std::env::var("ITERATE_STANDALONE_MODE").is_ok()
         || std::env::var("ITERATE_MCP_REQUEST_FILE").is_ok()
         || args.get(1).is_some_and(|arg| arg == "--mcp-request")

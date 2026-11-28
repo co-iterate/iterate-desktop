@@ -1606,6 +1606,7 @@ mod tests {
         let _ = fs::remove_file(response_file);
     }
 
+    #[cfg(unix)]
     #[test]
     fn atomic_route_write_replaces_symlink_without_touching_target() {
         use std::os::unix::fs::symlink;

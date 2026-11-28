@@ -787,7 +787,15 @@ const CLAUDE_RULES_BEGIN: &str =
 const RULES_END: &str = "<!-- iterate-zhi:end -->";
 /// 用户照说明书手写进 CLAUDE.md 的规则也以这个标题开头；已有时不再追加第二份。
 const RULES_HEADING: &str = "## iterate 交互协议";
-/// Codex 与 Claude Code 共用的一份「iterate 交互协议」。
+const CODEX_OPT_IN_HEADING: &str = "## zhi 按需调用";
+const CODEX_RULES_BODY: &str = "## iterate 交互协议
+
+1. 默认在 Codex 聊天中用文字回复。只有用户当前消息明确要求调用 zhi 时，才在用户直接交互的前台对话开启弹窗。子代理、后台任务与定时任务用文字或各自的输出渠道。
+2. 首页运行时，调用一次 call_zhi 并等待返回。message 写当前结果或问题，project_path 填实际工作区的绝对路径。回复中的图片和附件也属于当前输入。
+3. 返回继续对话为 true 时，处理用户这一轮的输入，把实际答复放进下一次 call_zhi 后等待。每轮只保留一个等待中的调用。
+4. 关闭弹窗、明确结束、返回 false、首页关闭或调用失败时退出本段弹窗交互。之后使用文字，直到用户再次主动开启。";
+
+/// Claude Code 原有交互协议。
 const IZHI_RULES_BODY: &str = "## iterate 交互协议
 
 本规则只约束用户直接交互的前台主会话；子代理、后台任务、定时任务不调用 call_zhi。
@@ -836,7 +844,12 @@ fn rules_path(rules: RulesFile) -> Result<PathBuf, String> {
 }
 
 fn rules_block(begin: &str) -> String {
-    format!("{begin}\n{IZHI_RULES_BODY}\n{RULES_END}")
+    let body = if begin == CODEX_RULES_BEGIN {
+        CODEX_RULES_BODY
+    } else {
+        IZHI_RULES_BODY
+    };
+    format!("{begin}\n{body}\n{RULES_END}")
 }
 
 /// 标记段的字节范围（含两端标记）；只认第一对完整的标记。
@@ -848,6 +861,11 @@ fn rules_span(text: &str, begin: &str) -> Option<(usize, usize)> {
 
 /// 已有标记段就原位替换，否则追加到末尾；标记段外的用户内容一字不动。
 fn upsert_rules(text: &str, begin: &str) -> String {
+    if begin == CODEX_RULES_BEGIN
+        && text.lines().any(|line| line.trim() == CODEX_OPT_IN_HEADING)
+    {
+        return remove_rules(text, begin).unwrap_or_else(|| text.to_owned());
+    }
     let block = rules_block(begin);
     if let Some((start, end)) = rules_span(text, begin) {
         return format!("{}{}{}", &text[..start], block, &text[end..]);
@@ -1932,6 +1950,7 @@ command = "/other"
         assert!(unstable_location_reason(Path::new("/Applications/iterate.app/Contents/MacOS/mcp-server")).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn atomic_write_follows_symlinked_config_and_keeps_permissions() {
         use std::os::unix::fs::PermissionsExt;
@@ -1949,6 +1968,7 @@ command = "/other"
         assert_eq!(fs::metadata(&real).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
+    #[cfg(unix)]
     #[test]
     fn dangling_symlink_config_is_refused_and_left_intact() {
         let dir = tempfile::tempdir().unwrap();
@@ -1977,6 +1997,7 @@ command = "/other"
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"v\":3}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn broken_stable_link_is_not_reported_as_current() {
         let dir = tempfile::tempdir().unwrap();
@@ -2011,7 +2032,7 @@ command = "/other"
         assert!(output.starts_with("前文\n\n"));
         assert!(output.ends_with("\n\n后文\n"));
         assert!(!output.contains("旧规则"));
-        assert!(output.contains(IZHI_RULES_BODY));
+        assert!(output.contains(CODEX_RULES_BODY));
     }
 
     #[test]
@@ -2034,14 +2055,12 @@ command = "/other"
     // --- Claude Code 调用规则（CLAUDE.md）---
 
     #[test]
-    fn claude_rules_share_the_codex_protocol_text() {
-        let codex = upsert_codex_rules("");
-        let claude = upsert_claude_rules("");
-        assert!(claude.starts_with(CLAUDE_RULES_BEGIN));
-        assert!(claude.ends_with(&format!("{RULES_END}\n")));
-        // 两家只有开始标记不同，正文是同一个常量。
-        assert!(codex.contains(IZHI_RULES_BODY) && claude.contains(IZHI_RULES_BODY));
-        assert_eq!(codex.replace(CODEX_RULES_BEGIN, ""), claude.replace(CLAUDE_RULES_BEGIN, ""));
+    fn codex_keeps_user_opt_in_rules_without_adding_a_second_protocol() {
+        let user = "## zhi 按需调用\n\n只在我要求时弹窗。\n";
+        assert_eq!(upsert_codex_rules(user), user);
+        let old = format!("{user}\n{CODEX_RULES_BEGIN}\n旧规则\n{RULES_END}\n");
+        assert_eq!(upsert_codex_rules(&old), user);
+        assert!(upsert_claude_rules("").contains(IZHI_RULES_BODY));
     }
 
     #[test]
