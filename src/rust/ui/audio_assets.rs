@@ -45,8 +45,7 @@ impl AudioAssetManager {
             return Ok(());
         }
 
-        // 回退到文件系统加载（开发环境）
-        eprintln!("⚠️ 内嵌资源加载失败，尝试从开发环境文件系统加载...");
+        // 公开发行版可以没有内置音效，只有开发目录存在时才回退扫描。
         self.scan_audio_directory(app)
     }
 
@@ -77,12 +76,11 @@ impl AudioAssetManager {
             .unwrap_or_default()
             .join("src/rust/assets/resources");
 
-        if !sounds_dir.exists() {
-            return Err(anyhow::anyhow!("开发环境音频目录不存在: {:?}", sounds_dir));
-        }
-
-        let entries =
-            fs::read_dir(&sounds_dir).map_err(|e| anyhow::anyhow!("读取音频目录失败: {}", e))?;
+        let entries = match fs::read_dir(&sounds_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(anyhow::anyhow!("读取音频目录失败: {}", error)),
+        };
 
         for entry in entries {
             let entry = entry.map_err(|e| anyhow::anyhow!("读取目录项失败: {}", e))?;

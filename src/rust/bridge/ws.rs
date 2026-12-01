@@ -1446,10 +1446,49 @@ static PHONE_ACTION_JOBS: Lazy<Arc<RwLock<HashMap<String, PhoneActionJobEntry>>>
     Lazy::new(|| Arc::new(RwLock::new(HashMap::new())));
 
 fn mobile_auth_required() -> bool {
-    // Bridge authentication is now a product invariant rather than an opt-in
-    // rollout flag on macOS. Other platforms retain the 0.5.8 behavior until
-    // they have an equivalent signed-process IPC boundary.
+    // macOS uses signed-process capabilities even for local desktop requests.
     cfg!(target_os = "macos")
+}
+
+fn public_mobile_auth_required() -> bool {
+    cfg!(target_os = "windows") || mobile_auth_required()
+}
+
+fn windows_forwarded_bridge_request(headers: &HeaderMap) -> bool {
+    if !cfg!(target_os = "windows") {
+        return false;
+    }
+
+    let local_host = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
+        .is_some_and(|authority| {
+            let host = authority.host();
+            !authority.as_str().contains('@')
+                && (host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback()))
+        });
+    !local_host
+        || [
+            "forwarded",
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "cf-ray",
+            "cf-connecting-ip",
+            "cf-visitor",
+        ]
+        .iter()
+        .any(|header| headers.contains_key(*header))
+}
+
+fn windows_remote_bridge_request(headers: &HeaderMap, remote_addr: SocketAddr) -> bool {
+    cfg!(target_os = "windows")
+        && (!remote_addr.ip().is_loopback() || windows_forwarded_bridge_request(headers))
 }
 
 /// The Bridge terminates plain HTTP locally, while Cloudflare or another
@@ -1538,9 +1577,6 @@ fn browser_websocket_origin_is_allowed(
     headers: &HeaderMap,
     allowed_browser_origins: Option<&[String]>,
 ) -> bool {
-    if !mobile_auth_required() {
-        return true;
-    }
     let Some(origin) = headers.get(header::ORIGIN) else {
         // A web-login cookie is only valid from the console origins captured
         // during pairing. Native bearer/capability clients normally omit it.
@@ -2984,7 +3020,7 @@ async fn healthy_fixed_public_pairing_result() -> Option<PairingCandidatesResult
     );
     let public_ws_auth_required = websocket_probe_auth_required(&public_ws_probe);
     let public_ws_ready =
-        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws_probe, mobile_auth_required());
+        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws_probe, public_mobile_auth_required());
     let root_tunnel_authoritative_up = root_tunnel_is_authoritative_up(&root_tunnel);
 
     let public_candidate = fixed_public_pairing_candidate_from_probe(
@@ -3133,7 +3169,7 @@ async fn build_pairing_candidates(bridge_port: u16) -> PairingCandidatesResult {
         };
     let public_ws_auth_required = websocket_probe_auth_required(&public_ws_probe);
     let public_ws_ready =
-        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws_probe, mobile_auth_required());
+        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws_probe, public_mobile_auth_required());
     let root_tunnel_authoritative_up = root_tunnel_is_authoritative_up(&root_tunnel);
     let public_transport_ready = has_configured_public_base_url
         && ((public_http_ok && public_ws_ready)
@@ -4956,6 +4992,7 @@ async fn start_bridge_server_inner(
 ) -> Result<(), Box<dyn std::error::Error>> {
     // 生产 tunnel 由系统 LaunchDaemon 常驻托管。bridge 启动时只在 daemon
     // 缺席时尝试拉起，避免每次 app 启动都无条件打断现有 tunnel 连接。
+    #[cfg(target_os = "macos")]
     tokio::spawn(async {
         let preferred_labels = [
             "system/xin.tobooks.cunzhi.cloudflared-proxied.root",
@@ -5369,8 +5406,11 @@ async fn handle_ws_upgrade(
     let forwarded_proto = debug_header_value(&headers, "x-forwarded-proto");
     let cf_ray = debug_header_value(&headers, "cf-ray");
     let host = debug_header_value(&headers, header::HOST.as_str());
-    let public_request =
-        is_public_bridge_request(&headers) || direct_network_peer_requires_auth(remote_addr);
+    let windows_remote = windows_remote_bridge_request(&headers, remote_addr);
+    let public_request = windows_remote
+        || is_public_bridge_request(&headers)
+        || direct_network_peer_requires_auth(remote_addr);
+    let auth_enforced = windows_remote || mobile_auth_required();
     let internal_authenticated = match authenticate_internal_websocket_once(&headers, remote_addr) {
         Ok(authenticated) => authenticated,
         Err(error) => {
@@ -5401,14 +5441,15 @@ async fn handle_ws_upgrade(
     let allowed_browser_origins = websocket_authentication
         .as_ref()
         .and_then(|authentication| authentication.allowed_browser_origins.as_deref());
-    if !browser_websocket_origin_is_allowed(&headers, allowed_browser_origins) {
+    if (auth_enforced || allowed_browser_origins.is_some())
+        && !browser_websocket_origin_is_allowed(&headers, allowed_browser_origins)
+    {
         return json_error_response(StatusCode::FORBIDDEN, "invalid_websocket_origin");
     }
     let auth_principal = websocket_authentication.map(|authentication| authentication.principal);
-    let auth_enforced = mobile_auth_required();
     if !internal_authenticated {
         if let Some((status, error)) =
-            websocket_auth_denial(public_request, auth_principal.as_ref())
+            websocket_auth_denial(auth_enforced, auth_principal.as_ref())
         {
             log::warn!(
                 "[Bridge][MobileAuth] rejecting anonymous public websocket upgrade host={} xff_present={} cf_ray_present={}",
@@ -5426,8 +5467,7 @@ async fn handle_ws_upgrade(
                 .into_response();
         }
     }
-    let scope_enforced =
-        !internal_authenticated && websocket_scope_enforced(public_request, auth_enforced);
+    let scope_enforced = !internal_authenticated && auth_enforced;
     log::info!(
         "[Bridge][WS Debug] upgrade ua={} host={} proto={} xff={} cf_ray={} authenticated={} auth_enforce={} scope_enforce={}",
         user_agent,
@@ -5502,7 +5542,7 @@ async fn handle_codex_live_ws_upgrade(
     let desktop_authenticated = if let Some(token) =
         websocket_desktop_token_from_protocols(&headers)
     {
-        if !remote_addr.ip().is_loopback() {
+        if !remote_addr.ip().is_loopback() || windows_forwarded_bridge_request(&headers) {
             return json_error_response(
                 StatusCode::UNAUTHORIZED,
                 "desktop_live_auth_requires_loopback",
@@ -5535,10 +5575,12 @@ async fn handle_codex_live_ws_upgrade(
         Ok(None) => return json_error_response(StatusCode::UNAUTHORIZED, "mobile_auth_required"),
         Err(error) => return bridge_auth_error_response(&error),
     };
-    if !browser_websocket_origin_is_allowed(
-        &headers,
-        authentication.allowed_browser_origins.as_deref(),
-    ) {
+    if public_mobile_auth_required()
+        && !browser_websocket_origin_is_allowed(
+            &headers,
+            authentication.allowed_browser_origins.as_deref(),
+        )
+    {
         return json_error_response(StatusCode::FORBIDDEN, "invalid_websocket_origin");
     }
     if !authentication.principal.has_scope(SCOPE_SESSION_RESPOND) {
@@ -5552,18 +5594,14 @@ async fn handle_codex_live_ws_upgrade(
 }
 
 fn websocket_auth_denial(
-    _public_request: bool,
+    auth_enforced: bool,
     principal: Option<&AuthPrincipal>,
 ) -> Option<(StatusCode, &'static str)> {
-    if mobile_auth_required() && principal.is_none() {
+    if auth_enforced && principal.is_none() {
         Some((StatusCode::UNAUTHORIZED, "mobile_auth_required"))
     } else {
         None
     }
-}
-
-fn websocket_scope_enforced(_public_request: bool, _mobile_auth_enforced: bool) -> bool {
-    mobile_auth_required()
 }
 
 async fn enforce_bridge_control_auth(
@@ -5574,18 +5612,22 @@ async fn enforce_bridge_control_auth(
     // Never trust a marker supplied by the network. Only this middleware may
     // add it after validating a loopback-only, method/path-bound capability.
     req.headers_mut().remove(TRUSTED_INTERNAL_CAPABILITY_HEADER);
+    let windows_remote = windows_remote_bridge_request(req.headers(), remote_addr);
 
     // Room capabilities bind the exact body and must be verified by the route.
     // The generic method/path verifier has no body digest and rejects them.
     // The route independently requires loopback and consumes the capability once.
     if body_bound_auth_deferred(req.method(), req.uri().path()) {
+        if windows_remote {
+            return json_error_response(StatusCode::UNAUTHORIZED, "internal_auth_requires_loopback");
+        }
         return next.run(req).await;
     }
 
     let method = req.method().as_str().to_string();
     let path = req.uri().path().to_string();
     if crate::bridge::auth::has_internal_bridge_bearer(req.headers()) {
-        if !remote_addr.ip().is_loopback() {
+        if !remote_addr.ip().is_loopback() || windows_remote {
             return json_error_response(
                 StatusCode::UNAUTHORIZED,
                 "internal_auth_requires_loopback",
@@ -5617,7 +5659,7 @@ async fn enforce_bridge_control_auth(
         };
     }
 
-    if !mobile_auth_required() {
+    if !mobile_auth_required() && !windows_remote {
         return next.run(req).await;
     }
 
@@ -5675,7 +5717,7 @@ async fn audit_public_control_request(req: Request, next: Next) -> Response {
                 cf_ray != "-",
                 has_bridge_auth_header(headers),
                 principal.is_some(),
-                mobile_auth_required(),
+                public_mobile_auth_required(),
                 truncate_audit_value(&user_agent, 160),
             );
             if mobile_auth_required()
@@ -7235,9 +7277,10 @@ fn stale_request_response() -> Response {
 }
 
 fn public_route_requires_auth(headers: &HeaderMap) -> bool {
-    mobile_auth_required()
+    public_mobile_auth_required()
         && (trusted_internal_capability(headers)
             || is_public_bridge_request(headers)
+            || windows_forwarded_bridge_request(headers)
             || has_bridge_auth_header(headers)
             || crate::bridge::auth::cookie_token_from_headers(headers).is_some())
 }
@@ -7252,7 +7295,7 @@ fn trusted_internal_capability(headers: &HeaderMap) -> bool {
 }
 
 fn direct_network_peer_requires_auth(remote_addr: SocketAddr) -> bool {
-    mobile_auth_required() && !remote_addr.ip().is_loopback()
+    public_mobile_auth_required() && !remote_addr.ip().is_loopback()
 }
 
 fn direct_network_bridge_auth_path(path: &str) -> bool {
@@ -11361,7 +11404,7 @@ async fn handle_api_restart_tunnel(
     );
     let public_ws_auth_required = websocket_probe_auth_required(&public_ws);
     let public_ws_effective_ok =
-        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws, mobile_auth_required());
+        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws, public_mobile_auth_required());
     let root_child_alive = root_tunnel
         .get("derived")
         .and_then(|derived| derived.get("child_alive"))
@@ -12898,7 +12941,7 @@ async fn handle_api_connection_status(
     );
     let public_ws_auth_required = websocket_probe_auth_required(&public_ws);
     let public_ws_effective_ok =
-        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws, mobile_auth_required());
+        websocket_probe_ok_or_auth_required(public_ws_ok, &public_ws, public_mobile_auth_required());
     let root_child_alive = root_tunnel
         .get("derived")
         .and_then(|derived| derived.get("child_alive"))
@@ -15570,7 +15613,7 @@ mod tests {
         websocket_desktop_token_from_protocols, websocket_device_id_from_message,
         websocket_device_token_from_message, websocket_device_token_from_protocols,
         websocket_device_token_from_uri, websocket_probe_auth_required,
-        websocket_probe_ok_or_auth_required, websocket_scope_enforced, ActiveSessionEntry,
+        websocket_probe_ok_or_auth_required, ActiveSessionEntry,
         ApnsLiveActivityInfo, ApnsLiveActivitySendStats, ApnsLiveActivityUpdateRequest,
         ApnsNotifyRequest, ApnsRegisterRequest, AuthPrincipal, BridgeHttpState, BridgeMessage,
         CacheLookupRoute, CacheMetrics, CachedPublicProbe, DeleteQuery, DesktopCodexLiveCommand,
@@ -18282,6 +18325,92 @@ mod tests {
         server.abort();
     }
 
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_forwarded_cloudflare_requests_require_paired_device_auth() {
+        use reqwest::StatusCode;
+
+        let _config = crate::config::paths::TempConfigDirForTest::new();
+        let device_token = "fixture-device-token";
+        let device = paired_device_record_for_test("fixture-phone", device_token);
+        let mut store = PairedDeviceStore::default();
+        replace_paired_device_record(&mut store, device);
+        super::save_paired_device_store_at(&super::paired_devices_path(), &store).unwrap();
+
+        let app = axum::Router::new()
+            .route("/api/active-sessions", axum::routing::get(handle_api_active_sessions))
+            .route(
+                "/api/phone-action-result",
+                axum::routing::get(super::handle_api_phone_action_result),
+            )
+            .route("/ws", axum::routing::get(super::handle_ws_upgrade))
+            .with_state(test_bridge_state())
+            .layer(axum::middleware::from_fn(super::audit_public_control_request))
+            .layer(axum::middleware::from_fn(super::enforce_bridge_control_auth));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .await
+                .unwrap();
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let sessions = format!("http://{address}/api/active-sessions");
+
+        let desktop = client.get(&sessions).send().await.unwrap();
+        assert_eq!(desktop.status(), StatusCode::OK);
+        let anonymous = client
+            .get(&sessions)
+            .header("cf-ray", "fixture-ray")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        let public_host = client
+            .get(&sessions)
+            .header("host", "bridge.example.test")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(public_host.status(), StatusCode::UNAUTHORIZED);
+        let paired = client
+            .get(&sessions)
+            .header("cf-ray", "fixture-ray")
+            .bearer_auth(device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paired.status(), StatusCode::OK);
+        let wrong_scope = client
+            .get(format!("http://{address}/api/phone-action-result?id=fixture-action"))
+            .header("cf-ray", "fixture-ray")
+            .bearer_auth(device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_scope.status(), StatusCode::FORBIDDEN);
+
+        let websocket = || {
+            client.get(format!("http://{address}/ws"))
+                .header("connection", "Upgrade")
+                .header("upgrade", "websocket")
+                .header("sec-websocket-version", "13")
+                .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        };
+        let anonymous_ws = websocket().header("cf-ray", "fixture-ray").send().await.unwrap();
+        assert_eq!(anonymous_ws.status(), StatusCode::UNAUTHORIZED);
+        let paired_ws = websocket()
+            .header("cf-ray", "fixture-ray")
+            .bearer_auth(device_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(paired_ws.status(), StatusCode::SWITCHING_PROTOCOLS);
+        let desktop_ws = websocket().send().await.unwrap();
+        assert_eq!(desktop_ws.status(), StatusCode::SWITCHING_PROTOCOLS);
+        server.abort();
+    }
+
     #[test]
     fn websocket_origin_accepts_exact_bridge_origin_and_rejects_sibling() {
         let mut headers = HeaderMap::new();
@@ -18779,18 +18908,12 @@ mod tests {
             scopes: vec![SCOPE_STATUS_READ.to_string()],
         };
 
-        assert_eq!(
-            websocket_auth_denial(false, None),
-            Some((StatusCode::UNAUTHORIZED, "mobile_auth_required"))
-        );
+        assert!(websocket_auth_denial(false, None).is_none());
         assert_eq!(
             websocket_auth_denial(true, None),
             Some((StatusCode::UNAUTHORIZED, "mobile_auth_required"))
         );
         assert!(websocket_auth_denial(true, Some(&principal)).is_none());
-        assert!(websocket_scope_enforced(false, false));
-        assert!(websocket_scope_enforced(true, false));
-        assert!(websocket_scope_enforced(false, true));
     }
 
     #[test]

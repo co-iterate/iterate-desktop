@@ -602,10 +602,22 @@ async fn recover_stale_quick_tunnel_owner(
 }
 
 fn websocket_probe_status_is_acceptable(status: reqwest::StatusCode) -> bool {
-    matches!(
-        status,
-        reqwest::StatusCode::SWITCHING_PROTOCOLS | reqwest::StatusCode::UNAUTHORIZED
-    )
+    status == reqwest::StatusCode::UNAUTHORIZED
+        || (!cfg!(target_os = "windows") && status == reqwest::StatusCode::SWITCHING_PROTOCOLS)
+}
+
+#[cfg(test)]
+#[test]
+fn websocket_route_proof_accepts_only_expected_statuses() {
+    use reqwest::StatusCode;
+
+    assert_eq!(
+        websocket_probe_status_is_acceptable(StatusCode::SWITCHING_PROTOCOLS),
+        !cfg!(target_os = "windows")
+    );
+    assert!(websocket_probe_status_is_acceptable(StatusCode::UNAUTHORIZED));
+    assert!(!websocket_probe_status_is_acceptable(StatusCode::OK));
+    assert!(!websocket_probe_status_is_acceptable(StatusCode::FOUND));
 }
 
 fn public_route_proof_client(
@@ -677,8 +689,9 @@ async fn public_route_endpoint_proof(
         };
 
         // Probe the exact WebSocket upgrade path over the same proxy-aware
-        // HTTP/1.1 client used for the cryptographic health proof. A protected
-        // Bridge intentionally answers 401 before upgrade; 101 is also valid.
+        // HTTP/1.1 client used for the cryptographic health proof. On Windows
+        // a public endpoint must reject anonymous upgrades, including when the
+        // tunnel accidentally points to an older instance of this installation.
         let websocket_ok = if health_ok {
             client
                 .get(&websocket_url)
@@ -1405,22 +1418,6 @@ mod tests {
             Some("false")
         ));
         assert!(quick_tunnel_test_capability_enabled_for(true, Some("1")));
-    }
-
-    #[test]
-    fn websocket_route_proof_accepts_upgrade_or_auth_gate_only() {
-        assert!(websocket_probe_status_is_acceptable(
-            reqwest::StatusCode::SWITCHING_PROTOCOLS
-        ));
-        assert!(websocket_probe_status_is_acceptable(
-            reqwest::StatusCode::UNAUTHORIZED
-        ));
-        assert!(!websocket_probe_status_is_acceptable(
-            reqwest::StatusCode::OK
-        ));
-        assert!(!websocket_probe_status_is_acceptable(
-            reqwest::StatusCode::FOUND
-        ));
     }
 
     #[test]
