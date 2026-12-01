@@ -107,7 +107,7 @@ export interface CompactMobilePairingSource {
   transport_mode: string
   base_url: string
   ws_url: string
-  candidates?: unknown[]
+  candidates?: (PairingStatusCandidate & { warning?: string | null })[]
   pairing_token: string
 }
 
@@ -166,6 +166,16 @@ export function resolveMobileConnectionBootstrap(
 }
 
 export function buildCompactMobilePairingPayload(payload: CompactMobilePairingSource) {
+  const candidates = payload.candidates?.map((candidate) => {
+    if (candidate.transport_mode !== 'public_tunnel' || !isHealthySecurePairingCandidate(candidate))
+      return candidate
+
+    // Healthy-route diagnostics stay on the desktop and take up QR capacity.
+    const compact = { ...candidate }
+    delete compact.warning
+    return compact
+  }) ?? []
+
   return {
     version: payload.version,
     device_id: payload.device_id,
@@ -174,7 +184,7 @@ export function buildCompactMobilePairingPayload(payload: CompactMobilePairingSo
     transport_mode: payload.transport_mode,
     base_url: payload.base_url,
     ws_url: payload.ws_url,
-    candidates: payload.candidates || [],
+    candidates,
     pairing_token: payload.pairing_token,
   }
 }

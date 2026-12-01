@@ -180,15 +180,31 @@ test('pairing freshness enforces a minimum lifetime', () => {
   assert.equal(pairingPayloadIsFresh({ expires_at: new Date(now + 30_000).toISOString() }, now, 30), false)
 })
 
-test('compact QR payload keeps only fields required by iPhone import', () => {
+test('compact pairing QR drops healthy public-route diagnostics and preserves connection fields', () => {
   const payload = buildCompactMobilePairingPayload({
     version: 2,
     device_id: 'mac',
     issued_at: '2026-08-14T00:00:00Z',
     expires_at: '2026-08-14T00:10:00Z',
-    transport_mode: 'cloudflare_tunnel',
-    base_url: 'https://quick.trycloudflare.com',
-    ws_url: 'wss://quick.trycloudflare.com/ws',
+    transport_mode: 'public_tunnel',
+    base_url: 'https://iterate.example.com',
+    ws_url: 'wss://iterate.example.com/ws',
+    candidates: [
+      {
+        transport_mode: 'public_tunnel',
+        base_url: 'https://iterate.example.com',
+        ws_url: 'wss://iterate.example.com/ws',
+        health: 'healthy',
+        disabled: false,
+        warning: 'Desktop-only readiness detail',
+      },
+      {
+        transport_mode: 'public_tunnel',
+        health: 'degraded',
+        disabled: true,
+        warning: 'Unavailable alternative',
+      },
+    ],
     pairing_token: 'one-use-token',
   })
   assert.deepEqual(Object.keys(payload), [
@@ -202,6 +218,14 @@ test('compact QR payload keeps only fields required by iPhone import', () => {
     'candidates',
     'pairing_token',
   ])
+  assert.deepEqual(payload.candidates[0], {
+    transport_mode: 'public_tunnel',
+    base_url: 'https://iterate.example.com',
+    ws_url: 'wss://iterate.example.com/ws',
+    health: 'healthy',
+    disabled: false,
+  })
+  assert.equal(payload.candidates[1]?.warning, 'Unavailable alternative')
 })
 
 test('singleFlight coalesces duplicate pairing issue requests', async () => {

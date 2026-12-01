@@ -47,12 +47,13 @@ const {
   cancel,
 } = useMobileConnectionSetup()
 
-const { dataUrl: qrCodeUrl, error: qrCodeError } = useLocalQrCode(qrSource, { width: 320 })
+const { dataUrl: qrCodeUrl, error: qrCodeError } = useLocalQrCode(qrSource, { format: 'svg', width: 388, margin: 4, errorCorrectionLevel: 'L' })
 const { dataUrl: appStoreQrUrl } = useLocalQrCode(IPHONE_APP_STORE_URL, { width: 240 })
 
 // 配对码只有装了 App 才扫得开，所以先给安装入口；确认过一次就不再拦
 const appInstallConfirmed = ref(readAppInstallConfirmed())
 const showInstallStep = computed(() => state.value.stage === 'waiting_for_claim' && !appInstallConfirmed.value)
+const showPairingCode = computed(() => !panel.value && state.value.stage === 'waiting_for_claim' && !showInstallStep.value)
 
 const stageText = computed(() => {
   if (showInstallStep.value)
@@ -63,7 +64,7 @@ const stageText = computed(() => {
     case 'setup_required': return '需要配置正式公网连接'
     case 'recovering_formal_route': return '正在恢复正式公网连接'
     case 'issuing_pairing': return '正在生成一次性二维码'
-    case 'waiting_for_claim': return '用 iPhone 扫描二维码'
+    case 'waiting_for_claim': return '用手机扫描配对码'
     case 'waiting_for_connection': return 'iPhone 已认领，正在建立安全连接'
     case 'complete': return 'iPhone 已连接'
     case 'repair_required': return '正式公网连接需要修复'
@@ -96,7 +97,7 @@ async function copyQrSource() {
   if (!qrSource.value)
     return
   await navigator.clipboard.writeText(qrSource.value)
-  notice.value = '已复制。用 AirDrop 或「信息」发到 iPhone，在 iPhone 上复制后，到扫码页点「扫不出来？」粘贴。'
+  notice.value = '配对链接已复制，请在自己手机的 iterate 扫码页粘贴。'
 }
 
 async function copyAppStoreUrl() {
@@ -242,6 +243,7 @@ async function copyAliyunIpPrompt() {
 
 watch(show, (visible) => {
   panel.value = visible ? props.initialPanel ?? '' : ''
+  showScanFallback.value = false
   testState.value = 'idle'
   if (visible)
     void bootstrap()
@@ -254,12 +256,13 @@ watch(show, (visible) => {
   <n-modal
     v-model:show="show"
     preset="card"
-    title="连接 iPhone"
+    :title="showPairingCode ? '用手机的 iterate 扫码配对' : '连接 iPhone'"
     class="mobile-connection-wizard"
+    :class="{ 'mobile-connection-wizard--pairing': showPairingCode }"
     :bordered="false"
   >
-    <n-space vertical size="large">
-      <div v-if="!panel">
+    <n-space vertical :size="showPairingCode ? 8 : 'large'">
+      <div v-if="!panel && !showPairingCode">
         <div class="text-base font-semibold">
           {{ stageText }}
         </div>
@@ -268,7 +271,7 @@ watch(show, (visible) => {
         </div>
       </div>
 
-      <ol v-if="!panel && guideStep >= 0" class="guide-steps" aria-label="连接步骤">
+      <ol v-if="!panel && !showPairingCode && guideStep >= 0" class="guide-steps" aria-label="连接步骤">
         <li
           v-for="(label, index) in GUIDE_STEPS"
           :key="label"
@@ -440,62 +443,51 @@ watch(show, (visible) => {
         </div>
       </template>
 
-      <template v-else-if="state.stage === 'waiting_for_claim'">
+      <div v-else-if="state.stage === 'waiting_for_claim'" class="pair-layout">
         <div class="pair-qr">
-          <div class="qr-card">
+          <div class="qr-card qr-card--pairing">
             <n-spin v-if="!qrCodeUrl" size="small" />
-            <img v-else :src="qrCodeUrl" alt="iPhone 一次性连接二维码" class="qr-image">
+            <img v-else :src="qrCodeUrl" alt="一次性配对二维码" class="qr-image">
           </div>
-          <div class="pair-qr__tools">
+        </div>
+        <div class="pair-details">
+          <div class="pair-steps">
+            <div v-if="scanHint" class="pair-hint">
+              {{ scanHint }}
+            </div>
+            <div class="pair-meta" aria-live="polite">
+              <span v-if="pairingPayload?.device_name">{{ pairingPayload.device_name }}</span>
+              <span>经 {{ formalRouteLabel }}</span>
+              <span>{{ expiresInText }} 后过期</span>
+            </div>
+          </div>
+          <div v-if="qrCodeError" class="text-xs text-error">
+            本地二维码生成失败：{{ qrCodeError.message }}
+          </div>
+          <div class="pair-links">
             <button type="button" class="wizard-link" @click="issueFreshPairing">
               刷新
             </button>
+            <button type="button" class="wizard-link" :aria-expanded="showScanFallback" @click="showScanFallback = !showScanFallback">
+              扫不出来？
+            </button>
+            <button type="button" class="wizard-link" @click="backToInstallStep">
+              还没装 App？
+            </button>
+            <button type="button" class="wizard-link" @click="panel = 'manage'">
+              管理连接
+            </button>
           </div>
-        </div>
-        <div class="pair-steps">
-          <div class="pair-steps__main">
-            用 iPhone 上的 iterate Remote 扫一扫
-          </div>
-          <div v-if="scanHint" class="pair-hint">
-            {{ scanHint }}
-          </div>
-          <div class="pair-meta" aria-live="polite">
-            <span v-if="pairingPayload?.device_name">{{ pairingPayload.device_name }}</span>
-            <span>经 {{ formalRouteLabel }}</span>
-            <span>{{ expiresInText }} 后过期</span>
-          </div>
-        </div>
-        <div v-if="qrCodeError" class="text-xs text-error">
-          本地二维码生成失败：{{ qrCodeError.message }}
-        </div>
-        <div class="scan-fallback">
-          <button
-            v-if="!showScanFallback"
-            type="button"
-            class="wizard-link wizard-link--muted"
-            :aria-expanded="showScanFallback"
-            @click="showScanFallback = true"
-          >
-            扫不出来？
-          </button>
-          <template v-else>
+          <div v-if="showScanFallback" class="scan-fallback">
             <n-button type="primary" size="large" class="tap-target" :disabled="!qrSource" @click="copyQrSource">
               复制配对链接
             </n-button>
             <div class="scan-fallback__hint">
-              用 AirDrop 或「信息」发到 iPhone，在 iPhone 上复制这段链接，再到扫码页点「扫不出来？」→「粘贴」。链接里带着配对凭证，别发到微信等第三方聊天里；它和二维码一样只能用一次，过期后点「刷新」。
+              在自己手机的 iterate 扫码页粘贴链接即可配对。链接含一次性配对凭证，请勿分享给他人。
             </div>
-          </template>
+          </div>
         </div>
-        <div class="pair-links">
-          <button type="button" class="wizard-link" @click="backToInstallStep">
-            还没装 App？
-          </button>
-          <button type="button" class="wizard-link" @click="panel = 'manage'">
-            管理连接
-          </button>
-        </div>
-      </template>
+      </div>
 
       <template v-else-if="state.stage === 'waiting_for_connection'">
         <n-alert type="info" :bordered="false">
@@ -574,7 +566,7 @@ watch(show, (visible) => {
         </div>
       </template>
 
-      <div v-if="state.stage !== 'complete' && state.stage !== 'cancelled' && !panel" class="flex justify-end">
+      <div v-if="state.stage !== 'complete' && state.stage !== 'cancelled' && !panel && !showPairingCode" class="flex justify-end">
         <button type="button" class="wizard-link wizard-link--muted" @click="show = false">
           稍后再说
         </button>
@@ -587,6 +579,18 @@ watch(show, (visible) => {
 /* n-modal 渲染在 body 下，scoped 样式到不了；全部挂在弹窗自己的类名下 */
 .mobile-connection-wizard {
   width: min(460px, calc(100vw - 32px));
+}
+
+.mobile-connection-wizard.mobile-connection-wizard--pairing {
+  width: min(428px, calc(100% - 16px));
+}
+
+.mobile-connection-wizard--pairing > .n-card-header {
+  padding: 12px 16px;
+}
+
+.mobile-connection-wizard--pairing > .n-card-content {
+  padding: 0 12px 12px;
 }
 
 .mobile-connection-wizard .connection-progress {
@@ -633,15 +637,24 @@ watch(show, (visible) => {
   padding: 14px;
 }
 
+.mobile-connection-wizard .pair-layout,
+.mobile-connection-wizard .pair-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+
 .mobile-connection-wizard .pair-qr {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   justify-items: center;
   gap: 6px;
 }
 
 .mobile-connection-wizard .qr-card {
   display: flex;
-  width: 236px;
+  width: 320px;
   max-width: 100%;
   aspect-ratio: 1;
   align-items: center;
@@ -659,10 +672,11 @@ watch(show, (visible) => {
   image-rendering: pixelated;
 }
 
-.mobile-connection-wizard .pair-qr__tools {
-  display: flex;
-  gap: 16px;
-  font-size: 12px;
+.mobile-connection-wizard .qr-card--pairing {
+  width: min(100%, 388px, calc(100vh - 148px));
+  border-radius: 0;
+  border: 0;
+  padding: 0;
 }
 
 .mobile-connection-wizard .pair-steps {
@@ -670,11 +684,6 @@ watch(show, (visible) => {
   justify-items: center;
   gap: 6px;
   text-align: center;
-}
-
-.mobile-connection-wizard .pair-steps__main {
-  font-size: 14px;
-  font-weight: 500;
 }
 
 .mobile-connection-wizard .pair-hint {
@@ -717,10 +726,9 @@ watch(show, (visible) => {
 
 .mobile-connection-wizard .pair-links {
   display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(128, 128, 128, 0.15);
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px 16px;
   font-size: 13px;
 }
 
@@ -826,6 +834,21 @@ watch(show, (visible) => {
 @media (prefers-reduced-motion: reduce) {
   .mobile-connection-wizard .progress-ring--indeterminate {
     animation: none;
+  }
+}
+
+/* 矮窗口让操作靠右，使二维码可以占满可用高度。 */
+@media (min-width: 480px) and (max-height: 480px) {
+  .mobile-connection-wizard.mobile-connection-wizard--pairing {
+    width: min(560px, calc(100% - 16px));
+  }
+
+  .mobile-connection-wizard .pair-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(120px, 28%);
+  }
+
+  .mobile-connection-wizard .qr-card--pairing {
+    width: min(100%, 388px, calc(100vh - 76px));
   }
 }
 

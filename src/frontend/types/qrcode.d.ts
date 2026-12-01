@@ -11,6 +11,7 @@ declare module 'qrcode' {
 
   const QRCode: {
     toDataURL: (text: string, options?: QRCodeToDataURLOptions) => Promise<string>
+    toString: (text: string, options: QRCodeToDataURLOptions & { type: 'svg' }) => Promise<string>
   }
 
   export default QRCode
