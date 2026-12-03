@@ -227,7 +227,7 @@ coiterate 的协作团队：
       <td align="center"><img src="assets/community-qq-group.png" alt="iterate QQ群二维码" title="扫码加入 iterate QQ群" width="180" height="180"></td>
     </tr>
     <tr>
-      <td align="center"><sub>有效期至 2026-09-04；失效后请先加入 QQ 群联系管理员</sub></td>
+      <td align="center"><sub>有效期至 2026-12-10；失效后请先加入 QQ 群联系管理员</sub></td>
       <td align="center"><sub>群号：186107551</sub></td>
     </tr>
   </tbody>

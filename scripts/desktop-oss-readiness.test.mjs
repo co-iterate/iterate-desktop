@@ -56,7 +56,7 @@ test('public README uses coiterate ownership and current product and community i
   assert.match(readme, /assets\/iterate-mobile-interceptor-zh\.png/)
   assert.match(readme, /assets\/community-wechat-group\.png/)
   assert.match(readme, /assets\/community-qq-group\.png/)
-  assert.match(readme, /有效期至 2026-09-04/)
+  assert.match(readme, /有效期至 2026-12-10/)
   assert.match(readme, /群号：186107551/)
   assert.match(readme, /CONTRIBUTING\.md/)
   assert.match(readme, /releases\/latest\/download\/iterate_aarch64\.dmg/)
