@@ -11,17 +11,28 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::Semaphore;
 use tokio::time::{timeout, Duration};
 
-const CODEX_APP_SERVER: &str = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
-const LEGACY_CODEX_APP_SERVER: &str = "/Applications/ChatGPT.app/Contents/Resources/codex";
-fn codex_app_server() -> &'static str {
-    if Path::new(CODEX_APP_SERVER).is_file() { CODEX_APP_SERVER } else { LEGACY_CODEX_APP_SERVER }
+#[cfg(target_os = "windows")]
+fn codex_app_server() -> Result<PathBuf, String> {
+    crate::ui::commands::resolve_codex_desktop_cli()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn codex_app_server() -> Result<PathBuf, String> {
+    [
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+        "/Applications/ChatGPT.app/Contents/Resources/codex",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
+    .ok_or_else(|| "未找到已安装的 Codex 客户端".to_string())
 }
 const MAX_SDP_BYTES: usize = 64 * 1024;
 const MAX_PROJECT_PATH_BYTES: usize = 4 * 1024;
@@ -452,9 +463,7 @@ impl CodexLiveProcess {
         if !cfg!(target_os = "macos") {
             return Err("Codex GPT-Live 当前仅支持 Mac host".to_string());
         }
-        if !std::path::Path::new(codex_app_server()).is_file() {
-            return Err("未找到已安装的 Codex 客户端".to_string());
-        }
+        codex_app_server()?;
 
         let daemon_started = Self::try_start_daemon().await;
         let mut process = Self::spawn(project_path, daemon_started)?;
@@ -626,8 +635,7 @@ impl CodexLiveProcess {
     }
 
     async fn try_start_daemon() -> bool {
-        let mut command = Command::new(codex_app_server());
-        configure_codex_command(&mut command);
+        let Ok(mut command) = codex_command() else { return false };
         command
             .args(["app-server", "daemon", "start"])
             .stdin(Stdio::null())
@@ -648,8 +656,7 @@ impl CodexLiveProcess {
     }
 
     fn spawn(project_path: &str, use_proxy: bool) -> Result<Self, String> {
-        let mut command = Command::new(codex_app_server());
-        configure_codex_command(&mut command);
+        let mut command = codex_command()?;
         command
             .args(if use_proxy {
                 vec!["app-server", "proxy"]
@@ -2139,6 +2146,15 @@ pub(super) async fn launch_codex_task_with_model(
         .to_string();
 
     process.thread_id = thread_id.clone();
+    let routed_prompt;
+    let prompt = if requested_model.is_empty() {
+        routed_prompt = format!(
+            "{prompt}\n调用 zhi 时请把 codex_thread_id 设为 {thread_id}，并将当前项目传入 project_path。为兼容仅转发正文的手机桥接版本，请在 zhi 的 message 末尾原样附加隐藏标记 <!--iterate-launch:{thread_id}-->。"
+        );
+        &routed_prompt
+    } else {
+        prompt
+    };
     let turn = match process
         .request_silent(
             "turn/start",
@@ -2166,6 +2182,9 @@ pub(super) async fn launch_codex_task_with_model(
         display_name,
         reasoning_effort,
     };
+    if !process.task_needs_attention {
+        process.notify_task_feedback("running", "新任务正在处理");
+    }
     tokio::spawn(process.drain_task_events(thread_id, turn_id));
     Ok(result)
 }
@@ -2180,15 +2199,17 @@ fn resolve_codex_launch_selection(
         .get("data")
         .and_then(Value::as_array)
         .ok_or_else(|| "Codex model/list 未返回模型数组".to_string())?;
-    let model = models
-        .iter()
-        .find(|entry| {
-            entry.get("hidden").and_then(Value::as_bool) != Some(true)
-                && ["id", "model"]
-                    .iter()
-                    .any(|key| entry.get(key).and_then(Value::as_str) == Some(requested_model))
-        })
-        .ok_or_else(|| format!("当前账号不可用模型: {requested_model}"))?;
+    let mut visible = models.iter().filter(|entry| entry.get("hidden").and_then(Value::as_bool) != Some(true));
+    let model = if requested_model.is_empty() {
+        // 单击手机项目没有模型选择步骤，让本账号的 Codex 模型目录决定默认值。
+        visible.clone().find(|entry| entry.get("isDefault").and_then(Value::as_bool) == Some(true))
+            .or_else(|| visible.next())
+            .ok_or_else(|| "当前账号没有可用的 Codex 模型".to_string())?
+    } else {
+        visible.find(|entry| ["id", "model"].iter()
+                .any(|key| entry.get(key).and_then(Value::as_str) == Some(requested_model)))
+            .ok_or_else(|| format!("当前账号不可用模型: {requested_model}"))?
+    };
 
     let model_id = model
         .get("id")
@@ -2299,11 +2320,11 @@ pub(super) fn validated_project_path(raw: &str) -> Result<String, String> {
     }
     let path = Path::new(trimmed);
     if !path.is_absolute() {
-        return Err("目标项目必须是 Mac 上的绝对路径".to_string());
+        return Err("目标项目必须是电脑上的绝对路径".to_string());
     }
     let canonical = std::fs::canonicalize(path)
         .map_err(|error| format!("目标项目不存在或无法访问: {error}"))?;
-    if canonical == Path::new("/") || !canonical.is_dir() {
+    if canonical.parent().is_none() || !canonical.is_dir() {
         return Err("目标项目必须是具体的可访问目录".to_string());
     }
     canonical
@@ -2770,13 +2791,17 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn configure_codex_command(command: &mut Command) {
+fn codex_command() -> Result<Command, String> {
+    let cli = codex_app_server()?;
+    let mut command = Command::new(&cli);
+    #[cfg(windows)]
+    command.creation_flags(0x08000000); // CREATE_NO_WINDOW for the stdio child.
     command
         .env_remove("OPENAI_API_KEY")
         .env_remove("CODEX_API_KEY");
 
-    let Some(resources_dir) = Path::new(codex_app_server()).parent() else {
-        return;
+    let Some(resources_dir) = cli.parent() else {
+        return Ok(command);
     };
     let inherited_path = std::env::var_os("PATH")
         .unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"));
@@ -2785,6 +2810,7 @@ fn configure_codex_command(command: &mut Command) {
     if let Ok(path) = std::env::join_paths(search_paths) {
         command.env("PATH", path);
     }
+    Ok(command)
 }
 
 fn normalized_voice_intent(text: &str) -> String {
@@ -3456,6 +3482,19 @@ for line in sys.stdin:
                 .to_str()
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn mobile_project_launch_selects_visible_account_default() {
+        let model = |id: &str, hidden: bool, default: bool| json!({
+            "id": id, "hidden": hidden, "isDefault": default,
+            "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]
+        });
+        let catalog = json!({"data": [model("hidden", true, true), model("first", false, false), model("preferred", false, true)]});
+        assert_eq!(resolve_codex_launch_selection(&catalog, "", None).unwrap().0, "preferred");
+        let no_default = json!({"data": [model("hidden", true, true), model("first", false, false)]});
+        assert_eq!(resolve_codex_launch_selection(&no_default, "", None).unwrap().0, "first");
+        assert!(resolve_codex_launch_selection(&json!({"data":[]}), "", None).is_err());
     }
 
     #[test]

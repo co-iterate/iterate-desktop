@@ -4,18 +4,19 @@ import { ref, toValue, watch } from 'vue'
 
 interface LocalQrCodeOptions {
   width?: number
+  scale?: number
   margin?: number
 }
 
-export function useLocalQrCode(source: MaybeRefOrGetter<string>, options: LocalQrCodeOptions = {}) {
+export function useLocalQrCode(source: MaybeRefOrGetter<string>, options: MaybeRefOrGetter<LocalQrCodeOptions> = {}) {
   const dataUrl = ref('')
   const error = ref<Error | null>(null)
   const isGenerating = ref(false)
   let generation = 0
 
   watch(
-    () => toValue(source).trim(),
-    async (value) => {
+    [() => toValue(source).trim(), () => toValue(options)],
+    async ([value, { width, scale, margin }]) => {
       const currentGeneration = ++generation
       error.value = null
 
@@ -29,8 +30,8 @@ export function useLocalQrCode(source: MaybeRefOrGetter<string>, options: LocalQ
       try {
         const nextDataUrl = await QRCode.toDataURL(value, {
           errorCorrectionLevel: 'M',
-          width: options.width ?? 320,
-          margin: options.margin ?? 1,
+          ...(scale === undefined ? { width: width ?? 320 } : { scale }),
+          margin: margin ?? 1,
           color: {
             dark: '#000000',
             light: '#ffffff',

@@ -1611,6 +1611,7 @@ pub(crate) async fn record_user_response_node(
         link_url: None,
         link_title: None,
         request_id: request_key.clone(),
+        mobile_operation_id: extract_response_metadata_string(response, &["mobile_operation_id"]),
         run_id: extract_response_metadata_string(response, &["run_id", "runId"]),
         generation: extract_response_metadata_u64(
             response,
@@ -2546,7 +2547,7 @@ fn codex_desktop_cli_candidates() -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn resolve_codex_desktop_cli() -> Result<PathBuf, String> {
+pub(crate) fn resolve_codex_desktop_cli() -> Result<PathBuf, String> {
     let candidates = codex_desktop_cli_candidates();
     candidates
         .iter()

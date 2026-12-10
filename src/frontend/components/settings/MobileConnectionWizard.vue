@@ -10,7 +10,7 @@ import {
   readAppInstallConfirmed,
   writeAppInstallConfirmed,
 } from './mobileAppInstall'
-import { mobileConnectionFailureText } from './mobileConnectionMachine'
+import { buildCompactAndroidPairingPayload, mobileConnectionFailureText } from './mobileConnectionMachine'
 import MobileConnectionManager from './MobileConnectionManager.vue'
 import { buildAliyunIpRouteSetupPrompt } from './mobileConnectionPrompts'
 import { mobileRouteLabel, mobileRouteScanHint } from './mobileRouteOptions'
@@ -25,7 +25,7 @@ import {
 import { useMobileConnectionSetup } from './useMobileConnectionSetup'
 
 // 设置页可以直接打开「管理连接」
-const props = defineProps<{ initialPanel?: 'manage' }>()
+const props = defineProps<{ initialPanel?: 'manage', android?: boolean }>()
 const show = defineModel<boolean>('show', { default: false })
 // 出码页只放二维码；连接方式收在「管理连接」的高级设置里，连不上时才在修复页直接给「更换」
 const panel = ref<'' | 'manage' | 'choose' | 'tailscale'>('')
@@ -47,25 +47,33 @@ const {
   cancel,
 } = useMobileConnectionSetup()
 
-const { dataUrl: qrCodeUrl, error: qrCodeError } = useLocalQrCode(qrSource, { width: 320 })
+const displayQrSource = computed(() => {
+  if (!props.android)
+    return qrSource.value
+  return state.value.stage === 'waiting_for_claim' && pairingPayload.value
+    ? JSON.stringify(buildCompactAndroidPairingPayload(pairingPayload.value))
+    : ''
+})
+const qrOptions = computed(() => props.android ? { scale: 8, margin: 4 } : { width: 320 })
+const { dataUrl: qrCodeUrl, error: qrCodeError } = useLocalQrCode(displayQrSource, qrOptions)
 const { dataUrl: appStoreQrUrl } = useLocalQrCode(IPHONE_APP_STORE_URL, { width: 240 })
 
 // 配对码只有装了 App 才扫得开，所以先给安装入口；确认过一次就不再拦
 const appInstallConfirmed = ref(readAppInstallConfirmed())
-const showInstallStep = computed(() => state.value.stage === 'waiting_for_claim' && !appInstallConfirmed.value)
+const showInstallStep = computed(() => !props.android && state.value.stage === 'waiting_for_claim' && !appInstallConfirmed.value)
 
 const stageText = computed(() => {
   if (showInstallStep.value)
     return '先在 iPhone 上安装 iterate Remote'
   switch (state.value.stage) {
     case 'bootstrap': return '正在检查桌面端连接'
-    case 'preparing_bridge': return '正在准备这台 Mac'
+    case 'preparing_bridge': return props.android ? '正在准备这台电脑' : '正在准备这台 Mac'
     case 'setup_required': return '需要配置正式公网连接'
     case 'recovering_formal_route': return '正在恢复正式公网连接'
     case 'issuing_pairing': return '正在生成一次性二维码'
-    case 'waiting_for_claim': return '用 iPhone 扫描二维码'
-    case 'waiting_for_connection': return 'iPhone 已认领，正在建立安全连接'
-    case 'complete': return 'iPhone 已连接'
+    case 'waiting_for_claim': return props.android ? '扫码连接电脑' : '用 iPhone 扫描二维码'
+    case 'waiting_for_connection': return props.android ? '已识别，正在连接电脑…' : 'iPhone 已认领，正在建立安全连接'
+    case 'complete': return props.android ? '手机已连接' : 'iPhone 已连接'
     case 'repair_required': return '正式公网连接需要修复'
     case 'expired': return '二维码已过期'
     case 'cancelled': return '连接向导已取消'
@@ -96,7 +104,9 @@ async function copyQrSource() {
   if (!qrSource.value)
     return
   await navigator.clipboard.writeText(qrSource.value)
-  notice.value = '已复制。用 AirDrop 或「信息」发到 iPhone，在 iPhone 上复制后，到扫码页点「扫不出来？」粘贴。'
+  notice.value = props.android
+    ? '已复制。在「iterate 手机版」扫码页点「粘贴配对链接」。'
+    : '已复制。用 AirDrop 或「信息」发到 iPhone，在 iPhone 上复制后，到扫码页点「扫不出来？」粘贴。'
 }
 
 async function copyAppStoreUrl() {
@@ -190,6 +200,8 @@ const keepAwake = ref<boolean | null>(null)
 // 引导步骤条：装 App → 扫码 → 发一条测试消息（收到手机回执才算连通）
 const GUIDE_STEPS = ['装 App', '扫码配对', '测试送达']
 const guideStep = computed(() => {
+  if (props.android)
+    return -1
   if (showInstallStep.value)
     return 0
   if (state.value.stage === 'waiting_for_claim' || state.value.stage === 'waiting_for_connection')
@@ -242,6 +254,7 @@ async function copyAliyunIpPrompt() {
 
 watch(show, (visible) => {
   panel.value = visible ? props.initialPanel ?? '' : ''
+  showScanFallback.value = false
   testState.value = 'idle'
   if (visible)
     void bootstrap()
@@ -254,8 +267,9 @@ watch(show, (visible) => {
   <n-modal
     v-model:show="show"
     preset="card"
-    title="连接 iPhone"
+    :title="android ? '连接 Android' : '连接 iPhone'"
     class="mobile-connection-wizard"
+    :class="{ 'mobile-connection-wizard--android': android && state.stage === 'waiting_for_claim' }"
     :bordered="false"
   >
     <n-space vertical size="large">
@@ -263,9 +277,12 @@ watch(show, (visible) => {
         <div class="text-base font-semibold">
           {{ stageText }}
         </div>
-        <div class="mt-1 text-xs opacity-60">
+        <div v-if="!android" class="mt-1 text-xs opacity-60">
           iterate 只会通过这台 Mac 已配置并验证的正式公网路线生成二维码。
         </div>
+        <p v-else-if="state.stage === 'waiting_for_claim'" class="mt-1 text-sm">
+          打开「iterate 手机版」，用应用内相机扫描。
+        </p>
       </div>
 
       <ol v-if="!panel && guideStep >= 0" class="guide-steps" aria-label="连接步骤">
@@ -329,12 +346,15 @@ watch(show, (visible) => {
           <div class="text-xs font-medium">
             已经在用 Tailscale？
           </div>
-          <div class="mt-2 text-xs leading-5 opacity-65">
+          <div v-if="android" class="mt-2 text-xs leading-5 opacity-65">
+            手机和电脑登录同一个 Tailscale 账号。在 tailnet 的 DNS 设置中开启 MagicDNS 和 HTTPS 证书。
+          </div>
+          <div v-else class="mt-2 text-xs leading-5 opacity-65">
             Mac 和 iPhone 登录同一个 Tailscale 账号，iterate 只在你的 tailnet 内可达，不经过任何第三方服务器。
             iPhone 也要安装 Tailscale；tailnet 需在 DNS 设置里开启 MagicDNS 和 HTTPS 证书。
           </div>
           <div class="mt-1 flex gap-3">
-            <n-button text size="tiny" type="primary" @click="openExternal(TAILSCALE_IOS_APP_URL)">
+            <n-button v-if="!android" text size="tiny" type="primary" @click="openExternal(TAILSCALE_IOS_APP_URL)">
               iPhone 版 Tailscale
             </n-button>
             <n-button text size="tiny" type="primary" @click="openExternal(TAILSCALE_DNS_ADMIN_URL)">
@@ -444,7 +464,7 @@ watch(show, (visible) => {
         <div class="pair-qr">
           <div class="qr-card">
             <n-spin v-if="!qrCodeUrl" size="small" />
-            <img v-else :src="qrCodeUrl" alt="iPhone 一次性连接二维码" class="qr-image">
+            <img v-else :src="qrCodeUrl" :alt="android ? 'Android 一次性配对二维码' : 'iPhone 一次性连接二维码'" class="qr-image">
           </div>
           <div class="pair-qr__tools">
             <button type="button" class="wizard-link" @click="issueFreshPairing">
@@ -453,7 +473,7 @@ watch(show, (visible) => {
           </div>
         </div>
         <div class="pair-steps">
-          <div class="pair-steps__main">
+          <div v-if="!android" class="pair-steps__main">
             用 iPhone 上的 iterate Remote 扫一扫
           </div>
           <div v-if="scanHint" class="pair-hint">
@@ -482,13 +502,16 @@ watch(show, (visible) => {
             <n-button type="primary" size="large" class="tap-target" :disabled="!qrSource" @click="copyQrSource">
               复制配对链接
             </n-button>
-            <div class="scan-fallback__hint">
+            <div v-if="android" class="scan-fallback__hint">
+              在手机的扫码页点「粘贴配对链接」。链接仅供这次配对，过期后点「刷新」。
+            </div>
+            <div v-else class="scan-fallback__hint">
               用 AirDrop 或「信息」发到 iPhone，在 iPhone 上复制这段链接，再到扫码页点「扫不出来？」→「粘贴」。链接里带着配对凭证，别发到微信等第三方聊天里；它和二维码一样只能用一次，过期后点「刷新」。
             </div>
           </template>
         </div>
         <div class="pair-links">
-          <button type="button" class="wizard-link" @click="backToInstallStep">
+          <button v-if="!android" type="button" class="wizard-link" @click="backToInstallStep">
             还没装 App？
           </button>
           <button type="button" class="wizard-link" @click="panel = 'manage'">
@@ -504,7 +527,12 @@ watch(show, (visible) => {
       </template>
 
       <template v-else-if="state.stage === 'complete'">
-        <template v-if="testState !== 'delivered'">
+        <template v-if="android">
+          <n-button type="primary" size="large" block class="tap-target" @click="show = false">
+            完成
+          </n-button>
+        </template>
+        <template v-else-if="testState !== 'delivered'">
           <div class="test-card">
             <div class="font-medium">
               iPhone 已配对，最后试一下能不能收到消息
@@ -589,6 +617,10 @@ watch(show, (visible) => {
   width: min(460px, calc(100vw - 32px));
 }
 
+.mobile-connection-wizard--android {
+  width: min(600px, calc(100vw - 32px));
+}
+
 .mobile-connection-wizard .connection-progress {
   display: grid;
   grid-template-columns: 88px 1fr;
@@ -657,6 +689,11 @@ watch(show, (visible) => {
   height: auto;
   aspect-ratio: 1;
   image-rendering: pixelated;
+}
+
+.mobile-connection-wizard--android .qr-card {
+  width: min(520px, 58vh);
+  padding: 0;
 }
 
 .mobile-connection-wizard .pair-qr__tools {

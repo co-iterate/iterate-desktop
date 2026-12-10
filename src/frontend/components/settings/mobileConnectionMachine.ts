@@ -179,6 +179,16 @@ export function buildCompactMobilePairingPayload(payload: CompactMobilePairingSo
   }
 }
 
+export function buildCompactAndroidPairingPayload(payload: CompactMobilePairingSource) {
+  return {
+    version: payload.version,
+    expires_at: payload.expires_at.replace(/\.\d+(?=Z|[+-]\d\d:)/, ''),
+    base_url: payload.base_url.replace(/\/$/, ''),
+    ws_url: payload.ws_url,
+    pairing_token: payload.pairing_token,
+  }
+}
+
 export function connectedPairingSessionEvent(
   session: PairingSessionConnectionSnapshot,
   expectedSessionId: string,

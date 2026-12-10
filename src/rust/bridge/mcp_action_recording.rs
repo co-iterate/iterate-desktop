@@ -283,6 +283,7 @@ async fn record_bridge_response_node(
         link_url: None,
         link_title: None,
         request_id: request_key.clone(),
+        mobile_operation_id: None,
         run_id: None,
         generation: None,
         stale_of: None,

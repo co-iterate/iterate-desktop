@@ -942,9 +942,10 @@ impl TimelineSyncService {
     }
 
     async fn build_snapshot_message(
-        app_handle: &AppHandle,
+        app_handle: Option<&AppHandle>,
         request_id: Option<&str>,
         project_path: Option<&str>,
+        prefer_saved_timeline: bool,
     ) -> Option<BridgeMessage> {
         let request_key = Self::normalize_route_key(request_id);
         let project_key = Self::normalize_route_key(project_path);
@@ -956,14 +957,28 @@ impl TimelineSyncService {
         let lookup_request_key = request_key.clone().or_else(|| fallback_route.clone());
         let lookup_project_key = project_key.clone().or_else(|| fallback_route);
 
-        let Some(manager) = app_handle.try_state::<Arc<ConversationManager>>() else {
+        let gui_manager = app_handle.and_then(|app| app.try_state::<Arc<ConversationManager>>());
+        let saved_manager = if prefer_saved_timeline && request_key.is_some() && project_key.is_some() {
+            tokio::task::spawn_blocking(ConversationManager::new_with_forced_persistence).await.ok()
+        } else {
+            None
+        };
+        let saved_tree = if let Some(manager) = saved_manager.as_ref() {
+            manager.get_tree_for_route(lookup_request_key.as_deref(), lookup_project_key.as_deref()).await
+        } else {
+            None
+        };
+        let manager = if saved_tree.is_some() { saved_manager.as_ref() } else {
+            gui_manager.as_ref().map(|manager| manager.inner().as_ref())
+        };
+        let Some(manager) = manager else {
             log::warn!("[TimelineSync] ConversationManager 不可用，返回空快照");
             return Some(Self::empty_snapshot_message(request_key, project_key));
         };
 
-        let Some(tree_id) = manager
-            .get_tree_for_route(lookup_request_key.as_deref(), lookup_project_key.as_deref())
-            .await
+        let Some(tree_id) = (if saved_tree.is_some() { saved_tree } else {
+            manager.get_tree_for_route(lookup_request_key.as_deref(), lookup_project_key.as_deref()).await
+        })
         else {
             return Some(Self::empty_snapshot_message(request_key, project_key));
         };
@@ -6849,11 +6864,14 @@ async fn handle_axum_connection(
                                     }
                                 }
 
-                                if let Some(app_handle) = app_handle.as_ref() {
+                                let android_timeline = is_timeline_sync_request && auth_principal.as_ref()
+                                    .is_some_and(|principal| principal.client_kind == "android" && principal.has_scope(SCOPE_SESSION_READ));
+                                if app_handle.is_some() || android_timeline {
                                     if let Some(snapshot_msg) = TimelineSyncService::build_snapshot_message(
-                                        app_handle,
+                                        app_handle.as_ref(),
                                         timeline_request_id.as_deref(),
                                         timeline_project_path.as_deref(),
+                                        android_timeline,
                                     )
                                     .await
                                     {
@@ -10017,13 +10035,59 @@ async fn handle_api_open_codex_chat(
     headers: HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> Response {
-    if let Err(response) =
-        authorize_public_route_scope(&headers, SCOPE_WINDOW_SHOW, "missing_scope_window_show").await
-    {
+    if let Err(response) = authorize_project_launch(&headers, body.as_ref().map(|Json(body)| body)).await {
         return response;
     }
-
     open_codex_chat_response(body, "zhi", None).await
+}
+
+async fn authorize_project_launch(headers: &HeaderMap, body: Option<&serde_json::Value>) -> Result<(), Response> {
+    let principal = authorize_public_route_scope(headers, SCOPE_WINDOW_SHOW, "missing_scope_window_show").await?;
+    if trusted_internal_capability(headers) {
+        return Ok(());
+    }
+    // The legacy Windows bridge also serves local desktop clients. A model turn
+    // can run without anyone at the keyboard, so require an authenticated principal.
+    let automatic = body.is_some_and(|body| body.get("use_default_model").and_then(|v| v.as_bool()) == Some(true)
+        || cfg!(windows) && body.get("model").and_then(|v| v.as_str()).is_some_and(|model| !model.trim().is_empty()));
+    let Some(device) = principal.as_ref() else {
+        return if automatic { Err(json_error_response(StatusCode::UNAUTHORIZED, "device_auth_required")) } else { Ok(()) };
+    };
+    if !automatic && !device.client_kind.eq_ignore_ascii_case("android") {
+        return Ok(());
+    }
+    if !device.has_scope(SCOPE_WINDOW_SHOW) {
+        return Err(json_error_response(StatusCode::FORBIDDEN, "missing_scope_window_show"));
+    }
+    let Some(path) = body.and_then(|body| body.get("project_path")).and_then(serde_json::Value::as_str) else {
+        return if automatic { Err(json_error_response(StatusCode::BAD_REQUEST, "project_path_required")) } else { Ok(()) };
+    };
+    // 只允许启动本机为这部手机列出的项目；客户端筛选不能代替服务端的目录校验。
+    let roots = allowed_file_list_roots(Some(device)).await;
+    if !device.has_scope(SCOPE_FILE_LIST) || !mobile_launch_root_allowed(FilePath::new(path), &roots) {
+        return Err(json_error_response(StatusCode::FORBIDDEN, "project_launch_root_not_allowed"));
+    }
+    Ok(())
+}
+
+fn mobile_launch_root_allowed(path: &FilePath, roots: &[PathBuf]) -> bool {
+    path.is_absolute() && path.canonicalize().is_ok_and(|actual| roots.contains(&actual))
+}
+
+#[cfg(test)]
+#[test]
+fn mobile_project_launch_only_accepts_listed_roots() {
+    let parent = tempfile::tempdir().unwrap();
+    let project = parent.path().join("project");
+    let sibling = parent.path().join("project-copy");
+    let child = project.join("data");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir_all(&sibling).unwrap();
+    let roots = vec![project.canonicalize().unwrap()];
+    assert!(mobile_launch_root_allowed(&project, &roots));
+    assert!(!mobile_launch_root_allowed(&child, &roots));
+    assert!(!mobile_launch_root_allowed(&sibling, &roots));
+    assert!(!mobile_launch_root_allowed(FilePath::new("."), &roots));
 }
 
 async fn handle_api_create_codex_task(
@@ -10031,9 +10095,7 @@ async fn handle_api_create_codex_task(
     headers: HeaderMap,
     Json(mut body): Json<serde_json::Value>,
 ) -> Response {
-    if let Err(response) =
-        authorize_public_route_scope(&headers, SCOPE_WINDOW_SHOW, "missing_scope_window_show").await
-    {
+    if let Err(response) = authorize_project_launch(&headers, Some(&body)).await {
         return response;
     }
     let (project, prompt) = match super::codex_live::validate_new_codex_task(&body) {
@@ -10074,6 +10136,10 @@ async fn open_codex_chat_response(
         .and_then(|value| value.as_str())
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let use_default_model = body.as_ref()
+        .and_then(|Json(body)| body.get("use_default_model"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let effort = body
         .as_ref()
         .and_then(|Json(body)| body.get("effort"))
@@ -10123,7 +10189,8 @@ async fn open_codex_chat_response(
         };
     }
 
-    if let Some(model) = model {
+    if model.is_some() || use_default_model {
+        let model = model.unwrap_or_default();
         let Some(project_path) = project_path.as_deref() else {
             return (
                 StatusCode::BAD_REQUEST,
@@ -14468,6 +14535,7 @@ async fn handle_bridge_publish(
                             link_url: None,
                             link_title: None,
                             request_id: Some(route_id.clone()),
+                            mobile_operation_id: None,
                             run_id: None,
                             generation: None,
                             stale_of: None,
@@ -21802,7 +21870,7 @@ async fn handle_api_mobile_reply_status(
     }
 }
 
-fn valid_mobile_reply_operation(operation: &str) -> bool {
+pub(super) fn valid_mobile_reply_operation(operation: &str) -> bool {
     (16..=80).contains(&operation.len())
         && operation
             .chars()

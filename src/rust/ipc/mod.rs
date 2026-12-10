@@ -197,6 +197,7 @@ async fn record_request_node(app_handle: &AppHandle, req: &Value, project_path: 
             .and_then(|value| value.as_str())
             .map(ToOwned::to_owned),
         request_id: request_key.clone(),
+        mobile_operation_id: None,
         run_id: None,
         generation: None,
         stale_of: None,

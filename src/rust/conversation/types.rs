@@ -53,6 +53,8 @@ pub struct NodeMetadata {
     pub link_url: Option<String>,
     pub link_title: Option<String>,
     pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mobile_operation_id: Option<String>,
     #[serde(default)]
     pub run_id: Option<String>,
     #[serde(default)]

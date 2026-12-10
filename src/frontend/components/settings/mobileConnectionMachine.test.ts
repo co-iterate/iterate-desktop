@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import {
+  buildCompactAndroidPairingPayload,
   buildCompactMobilePairingPayload,
   connectedPairingSessionEvent,
   initialMobileConnectionState,
@@ -202,6 +203,27 @@ test('compact QR payload keeps only fields required by iPhone import', () => {
     'candidates',
     'pairing_token',
   ])
+})
+
+test('Android QR keeps the existing claim data without the import link or candidate routes', () => {
+  const source = {
+    version: 2,
+    device_id: 'desktop-id',
+    issued_at: '2026-08-14T00:00:00Z',
+    expires_at: '2026-08-14T00:10:00.456+00:00',
+    transport_mode: 'public_tunnel',
+    base_url: 'https://iterate.example.com/',
+    ws_url: 'wss://iterate.example.com/ws',
+    candidates: [healthyPublic],
+    pairing_token: 'synthetic-one-time-grant',
+  }
+  assert.deepEqual(buildCompactAndroidPairingPayload(source), {
+    version: 2,
+    expires_at: '2026-08-14T00:10:00+00:00',
+    base_url: 'https://iterate.example.com',
+    ws_url: 'wss://iterate.example.com/ws',
+    pairing_token: 'synthetic-one-time-grant',
+  })
 })
 
 test('singleFlight coalesces duplicate pairing issue requests', async () => {

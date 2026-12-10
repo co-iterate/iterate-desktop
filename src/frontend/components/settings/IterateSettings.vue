@@ -314,6 +314,8 @@ const webLoginSessions = ref<CloudflareWebLoginSession[]>([])
 const isLoading = ref(false)
 const showMobileConnectionWizard = ref(false)
 const mobileWizardInitialPanel = ref<'manage' | undefined>(undefined)
+const androidPairing = ref(false)
+const windowsPlatform = navigator.platform.toUpperCase().includes('WIN')
 const mobileRouteSummary = ref<{ label: string, healthy: boolean } | null>(null)
 
 async function refreshMobileRouteSummary() {
@@ -327,6 +329,7 @@ async function refreshMobileRouteSummary() {
 }
 
 function openMobileConnectionManager() {
+  androidPairing.value = false
   mobileWizardInitialPanel.value = 'manage'
   showMobileConnectionWizard.value = true
 }
@@ -991,7 +994,8 @@ async function checkHealth() {
   }
 }
 
-function startTunnel() {
+function openMobilePairing(android: boolean) {
+  androidPairing.value = android
   mobileWizardInitialPanel.value = undefined
   showMobileConnectionWizard.value = true
 }
@@ -1058,7 +1062,7 @@ async function refreshPairedDeviceFileRoots() {
       throw new Error(data.error || '设备目录授权读取失败')
 
     pairedFileRootDevices.value = (data.devices || []).filter(
-      device => device.client_kind.toLowerCase() === 'ios',
+      device => ['ios', 'android'].includes(device.client_kind.toLowerCase()),
     )
     if (!pairedFileRootDevices.value.some(device => device.device_id === selectedFileRootDeviceId.value))
       selectedFileRootDeviceId.value = pairedFileRootDevices.value[0]?.device_id || ''
@@ -1076,7 +1080,7 @@ async function refreshPairedDeviceFileRoots() {
 async function saveSelectedDeviceFileRoots(roots: string[]) {
   const deviceId = selectedFileRootDeviceId.value
   if (!deviceId) {
-    fileRootError.value = '请先选择要授权的 iPhone'
+    fileRootError.value = '请先选择要授权的手机'
     return
   }
 
@@ -1097,7 +1101,7 @@ async function saveSelectedDeviceFileRoots(roots: string[]) {
     if (!response.ok || !data.ok)
       throw new Error(data.error || '设备目录授权保存失败')
     await refreshPairedDeviceFileRoots()
-    message.success(roots.length ? '已更新这台 iPhone 的目录授权' : '已撤销这台 iPhone 的目录授权')
+    message.success(roots.length ? '已更新这台手机的目录授权' : '已撤销这台手机的目录授权')
   }
   catch (error: any) {
     fileRootError.value = String(error?.message || error || '设备目录授权保存失败')
@@ -1585,12 +1589,17 @@ onUnmounted(() => {
             手机连接
           </div>
           <div class="phone-card__sub">
-            在 iPhone 的 iterate Remote 里回复这台 Mac 上的任务。
+            {{ windowsPlatform ? '在手机上接收并回复这台电脑的任务。' : '在 iPhone 的 iterate Remote 里回复这台 Mac 上的任务。' }}
           </div>
         </div>
-        <n-button type="primary" @click="startTunnel">
-          连接 iPhone
-        </n-button>
+        <div class="flex flex-wrap justify-end gap-2">
+          <n-button v-if="windowsPlatform" type="primary" @click="openMobilePairing(true)">
+            连接 Android
+          </n-button>
+          <n-button :type="windowsPlatform ? 'default' : 'primary'" @click="openMobilePairing(false)">
+            连接 iPhone
+          </n-button>
+        </div>
       </div>
       <div class="phone-card__route">
         <span class="phone-card__label">连接方式</span>
@@ -2148,7 +2157,7 @@ onUnmounted(() => {
                   size="small"
                   type="primary"
                   :loading="isLoading"
-                  @click="startTunnel"
+                  @click="openMobilePairing(false)"
                 >
                   安全连接 iPhone
                 </n-button>
@@ -2220,7 +2229,7 @@ onUnmounted(() => {
                   使用已登记并验证的正式公网路线；尚未配置时会提供安全的 AI 配置提示词。
                 </div>
               </div>
-              <n-button size="small" type="primary" @click="showMobileConnectionWizard = true">
+              <n-button size="small" type="primary" @click="openMobilePairing(false)">
                 连接 iPhone
               </n-button>
             </div>
@@ -2247,7 +2256,7 @@ onUnmounted(() => {
               <div class="flex items-start justify-between gap-3">
                 <div class="min-w-0">
                   <div class="text-xs font-medium leading-relaxed">
-                    iPhone 目录浏览授权
+                    手机目录浏览授权
                   </div>
                   <div class="text-[11px] opacity-60 leading-relaxed">
                     只授权选中的设备；文件系统根 / 永不允许。
@@ -2263,10 +2272,10 @@ onUnmounted(() => {
                 v-model:value="selectedFileRootDeviceId"
                 size="small"
                 :options="fileRootDeviceOptions"
-                placeholder="选择 iPhone"
+                placeholder="选择手机"
               />
               <div v-else class="text-[11px] opacity-60 leading-relaxed bg-black-200/70 px-2 py-1.5 rounded">
-                暂无可授权的 iPhone 配对记录。
+                暂无已配对的手机。
               </div>
 
               <div
@@ -2538,7 +2547,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <MobileConnectionWizard v-model:show="showMobileConnectionWizard" :initial-panel="mobileWizardInitialPanel" />
+    <MobileConnectionWizard v-model:show="showMobileConnectionWizard" :initial-panel="mobileWizardInitialPanel" :android="androidPairing" />
   </n-space>
 </template>
 

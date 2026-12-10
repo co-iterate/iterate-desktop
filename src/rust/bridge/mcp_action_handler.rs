@@ -9,10 +9,21 @@ use super::mcp_action_recording::{
 use super::room_submit::{RoomDeliveryAttempt, RoomDeliveryResult};
 use super::ws::{
     bridge_debug_log, broadcast_custom_prompt_config_changed,
-    cleanup_completed_session_by_request_id, MCP_ACTION_CACHE_TTL_SECS,
+    cleanup_completed_session_by_request_id, valid_mobile_reply_operation, MCP_ACTION_CACHE_TTL_SECS,
 };
 use crate::conversation::ConversationManager;
 use tauri::{AppHandle, Emitter, Manager};
+
+fn copy_mobile_reply_operation(payload: &serde_json::Value, response: &mut serde_json::Value) {
+    let Some(operation) = payload.get("operation_id").and_then(|value| value.as_str()) else {
+        return;
+    };
+    if valid_mobile_reply_operation(operation) {
+        if let Some(metadata) = response.get_mut("metadata").and_then(|value| value.as_object_mut()) {
+            metadata.insert("mobile_operation_id".into(), operation.into());
+        }
+    }
+}
 
 /// None: not a cross-device source request; keep the local delivery paths.
 /// The source popup records the timeline when it consumes the winner, so the
@@ -62,7 +73,7 @@ pub(super) async fn try_handle_mcp_action_directly(
         action, project_path, request_id
     ));
 
-    let response = match action {
+    let mut response = match action {
         "submit" => {
             let user_input = payload
                 .get("user_input")
@@ -299,6 +310,7 @@ pub(super) async fn try_handle_mcp_action_directly(
         }
     };
 
+    copy_mobile_reply_operation(payload, &mut response);
     if let Some(result) = submit_cross_device_source(project_path, request_id, &response).await {
         return result;
     }
@@ -513,7 +525,7 @@ pub(super) async fn try_handle_mcp_action_headless(
         action, project_path, request_id
     ));
 
-    let response = match action {
+    let mut response = match action {
         "submit" => {
             let user_input = payload
                 .get("user_input")
@@ -646,6 +658,7 @@ pub(super) async fn try_handle_mcp_action_headless(
         }
     };
 
+    copy_mobile_reply_operation(payload, &mut response);
     if let Some(result) = submit_cross_device_source(project_path, request_id, &response).await {
         return result;
     }
